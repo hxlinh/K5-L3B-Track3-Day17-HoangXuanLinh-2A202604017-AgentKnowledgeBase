@@ -23,6 +23,11 @@ from .retriever import get_retriever
 
 MAX_EVIDENCE_CHARS = 14000      # what the controller and the generator get to see
 PAGE_CHARS = 5000               # open_page truncates long pages
+# What to do when the last verdict is NOT sufficient:
+#   "generate" - answer normally (ANSWER_SYSTEM already abstains when the context lacks the answer)
+#   "hedge"    - answer what the evidence supports, say what is missing, no firm conclusion
+#   "abstain"  - refuse: "The documentation does not cover this."
+INSUFFICIENT_MODE = "hedge"
 
 JUDGE_SYSTEM = """You control retrieval for a question-answering agent over the Graph Nexus SDK docs.
 Look at the question and the evidence collected so far. Evidence is SUFFICIENT only if a careful reader
@@ -84,8 +89,32 @@ def _context(evidence: dict[str, dict]) -> str:
 def judge(question: str, evidence: dict[str, dict], history: list[dict]) -> dict:
     """Ask the fast model for a sufficiency verdict + next action. Always returns a dict with
     keys sufficient (bool), missing (str), action (str), arg (str)."""
-    # Part 3 — TODO: build the prompt (question, evidence, previous actions), call llm.chat with
-    raise NotImplementedError("TODO(Part 3): build the prompt (question, evidence, previous actions), call llm.chat with")
+    slugs = ", ".join(dict.fromkeys(it["slug"] for it in evidence.values())) or "(none)"
+    done = "\n".join(f"- {h['action']}({h['arg']})" for h in history if h.get("action") != "answer") or "(none)"
+    prompt = (f"Question: {question}\n\n"
+              f"Evidence collected so far:\n{_context(evidence) or '(none)'}\n\n"
+              f"Pages already in the evidence: {slugs}\n\n"
+              f"Previous actions (do NOT repeat any of them):\n{done}\n\n"
+              "Reply with the JSON object only.")
+    raw = llm.parse_json(llm.chat(prompt, system=JUDGE_SYSTEM, tier="fast", max_tokens=400), default={})
+    if not isinstance(raw, dict):              # e.g. the model returned a JSON array
+        raw = {}
+
+    sufficient = _as_bool(raw.get("sufficient"))
+    action = str(raw.get("action") or "").strip()
+    arg = str(raw.get("arg") or "").strip()
+    # sufficient, unknown action, or a tool call without an argument -> stop and answer
+    if sufficient or action not in TOOLS or not arg:
+        action = "answer"
+    return {"sufficient": sufficient, "missing": str(raw.get("missing") or ""), "action": action,
+            "arg": arg if action != "answer" else "", "added": []}
+
+
+def _as_bool(v) -> bool:
+    """bool("false") is True in Python, so parse strings explicitly."""
+    if isinstance(v, str):
+        return v.strip().lower() in ("true", "yes", "1")
+    return v is True
 
 
 def answer(question: str, max_steps: int = 4) -> dict:
@@ -98,8 +127,40 @@ def answer(question: str, max_steps: int = 4) -> dict:
     3. generate(question, context). Record whether the last verdict was sufficient: that is the
        signal for *selective generation* (you may abstain when it is False).
     """
-    # Part 3 — TODO: implement the loop described above
-    raise NotImplementedError("TODO(Part 3): implement the loop described above")
+    evidence = {it["id"]: it for it in tool_search(question)}
+    trace: list[dict] = []
+    stop = "max_steps"                                   # (1) budget runs out unless we break
+    for _ in range(max_steps):
+        verdict = judge(question, evidence, trace)
+        trace.append(verdict)
+        if verdict["action"] == "answer":                # (2) judge says answer (or invalid verdict)
+            stop = "answer"
+            break
+        new = [it for it in TOOLS[verdict["action"]](verdict["arg"]) if it["id"] not in evidence]
+        verdict["added"] = [it["id"] for it in new]
+        if not new:                                      # (3) stuck: the action added nothing new
+            stop = "stuck"
+            break
+        evidence.update({it["id"]: it for it in new})
+        if len(format_chunks(list(evidence.values()))) > MAX_EVIDENCE_CHARS:
+            stop = "context_full"                        # (4) more evidence would push out the oldest
+            break
+
+    sufficient = bool(trace and trace[-1]["sufficient"])
+    context = _context(evidence)
+    missing = trace[-1]["missing"] if trace else ""
+    if sufficient or INSUFFICIENT_MODE == "generate":
+        text = generate(question, context)
+    elif INSUFFICIENT_MODE == "hedge":                   # partial answer, flag the gap, no firm conclusion
+        note = ("\n\n[Retrieval note: the evidence above may be incomplete. Still missing: "
+                f"{missing or 'unknown'}. Answer only the parts the evidence supports, state clearly "
+                "what is missing, and do not draw a firm conclusion beyond the evidence.]")
+        text = generate(question, context + note)
+    else:                                                # "abstain": selective generation, refuse
+        text = "The documentation does not cover this." + (f" (Missing: {missing})" if missing else "")
+    return {"answer": text, "pages": list(dict.fromkeys(it["slug"] for it in evidence.values())),
+            "steps": len(trace), "sufficient": sufficient, "stop": stop, "trace": trace,
+            "context_tokens": llm.approx_tokens(context)}
 
 
 if __name__ == "__main__":

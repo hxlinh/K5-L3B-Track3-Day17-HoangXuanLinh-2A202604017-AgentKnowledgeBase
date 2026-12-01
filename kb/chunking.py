@@ -45,8 +45,68 @@ def heading_chunks(page: dict, max_chars: int = 2000) -> list[dict]:
         most ~max_chars, each piece keeping the same breadcrumb.
       * Chunk text = breadcrumb + "\\n\\n" + body. Use _chunk() to build the dict.
     """
-    # Part 2 — TODO: walk the lines, track the heading path, flush a chunk per section
-    raise NotImplementedError("TODO(Part 2): walk the lines, track the heading path, flush a chunk per section")
+    title = page["title"]
+    path: list[tuple[int, str]] = []   # stack of (level, heading text) below the H1
+    body: list[str] = []               # lines of the current section
+    out: list[dict] = []
+    in_code = False
+
+    def flush() -> None:
+        text = "\n".join(body).strip()
+        body.clear()
+        if not text:                                   # (4) empty section -> skip
+            return
+        crumb = " > ".join([title] + [t for _, t in path])
+        for piece in _split_long(text, max_chars):     # (5) long section -> several chunks
+            out.append(_chunk(page, len(out), crumb, f"{crumb}\n\n{piece}"))
+
+    for line in page["markdown"].splitlines():
+        if _FENCE.match(line):                         # (1) toggle on ``` lines
+            in_code = not in_code
+        m = None if in_code else _HEADING.match(line)
+        if m is None:
+            body.append(line)
+            continue
+        flush()                                        # (3) new heading closes the section
+        level, text = len(m.group(1)), m.group(2).strip()
+        if level == 1:                                 # H1 = page title, not part of the path
+            path.clear()
+            continue
+        while path and path[-1][0] >= level:           # (2) pop same/deeper levels, then push
+            path.pop()
+        path.append((level, text))
+    flush()                                            # (3) last section of the page
+    return out
+
+
+def _split_long(text: str, max_chars: int) -> list[str]:
+    """Pack blank-line-separated paragraphs into pieces of at most ~max_chars.
+    Blank lines inside a ``` fence do not end a paragraph, so code blocks stay whole."""
+    if len(text) <= max_chars:
+        return [text]
+    paras, cur, in_code = [], [], False
+    for line in text.splitlines():
+        if _FENCE.match(line):
+            in_code = not in_code
+        if not line.strip() and not in_code:
+            if cur:
+                paras.append("\n".join(cur))
+                cur = []
+        else:
+            cur.append(line)
+    if cur:
+        paras.append("\n".join(cur))
+
+    pieces, buf = [], ""
+    for p in paras:
+        if buf and len(buf) + 2 + len(p) > max_chars:
+            pieces.append(buf)
+            buf = p
+        else:
+            buf = f"{buf}\n\n{p}" if buf else p
+    if buf:
+        pieces.append(buf)
+    return pieces
 
 
 def _chunk(page: dict, i: int, breadcrumb: str, text: str) -> dict:
